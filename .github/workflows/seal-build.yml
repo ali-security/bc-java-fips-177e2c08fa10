@@ -1,0 +1,85 @@
+name: seal-build
+
+# Build and test bcpkix-fips on the ali-security fork. The repackaging repo ships no CI,
+# so this follows its README "How to build": JDK 1.8 and 9 registered as Maven toolchains
+# (bcpkix-fips has only the java9 module-info layer), then `mvn package` for the module.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 and 9 (toolchains)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: |
+            8
+            9
+          cache: maven
+
+      - name: Set up JDK 17 (Maven runtime; the release was built by 17.0.16)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17.0.16"
+          cache: maven
+
+      - name: Register toolchains
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/toolchains.xml <<EOF
+          <toolchains>
+            <toolchain><type>jdk</type><provides><version>1.8</version></provides>
+              <configuration><jdkHome>${JAVA_HOME_8_X64}</jdkHome></configuration></toolchain>
+            <toolchain><type>jdk</type><provides><version>9</version></provides>
+              <configuration><jdkHome>${JAVA_HOME_9_X64}</jdkHome></configuration></toolchain>
+          </toolchains>
+          EOF
+          cat ~/.m2/toolchains.xml
+
+      - name: Cache Maven 3.9.11
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-3.9.11
+          key: apache-maven-3.9.11-${{ runner.os }}
+
+      - name: Install Maven 3.9.11
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz | tar xz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-3.9.11/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test bcpkix-fips
+        run: |
+          mvn -v
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -ntp -pl bcpkix-fips package -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -ntp -pl bcpkix-fips package
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          for f in bcpkix-fips/target/surefire-reports/*.txt; do [ -f "$f" ] && cat "$f"; done
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcpkix-fips-jar
+          path: bcpkix-fips/target/bcpkix-fips-2.1.10.jar
+          if-no-files-found: error
