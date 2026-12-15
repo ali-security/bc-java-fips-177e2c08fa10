@@ -38,11 +38,14 @@ import org.bouncycastle.cms.KeyTransRecipientId;
 import org.bouncycastle.cms.PasswordRecipient;
 import org.bouncycastle.cms.PasswordRecipientId;
 import org.bouncycastle.cms.RecipientId;
+import org.bouncycastle.cms.RecipientInfoGenerator;
 import org.bouncycastle.cms.RecipientInformation;
 import org.bouncycastle.cms.RecipientInformationStore;
 import org.bouncycastle.cms.jcajce.JceCMSContentEncryptorBuilder;
 import org.bouncycastle.cms.jcajce.JceKEKEnvelopedRecipient;
 import org.bouncycastle.cms.jcajce.JceKEKRecipientInfoGenerator;
+import org.bouncycastle.cms.jcajce.JceKEMEnvelopedRecipient;
+import org.bouncycastle.cms.jcajce.JceKEMRecipientInfoGenerator;
 import org.bouncycastle.cms.jcajce.JceKTSKeyTransEnvelopedRecipient;
 import org.bouncycastle.cms.jcajce.JceKTSKeyTransRecipientInfoGenerator;
 import org.bouncycastle.cms.jcajce.JceKeyAgreeEnvelopedRecipient;
@@ -53,6 +56,7 @@ import org.bouncycastle.cms.jcajce.JceKeyTransRecipientId;
 import org.bouncycastle.cms.jcajce.JceKeyTransRecipientInfoGenerator;
 import org.bouncycastle.cms.jcajce.JcePasswordEnvelopedRecipient;
 import org.bouncycastle.cms.jcajce.JcePasswordRecipientInfoGenerator;
+import org.bouncycastle.cms.jcajce.SealHKDFRecipientSupport;
 import org.bouncycastle.jcajce.spec.AEADParameterSpec;
 import org.bouncycastle.operator.OutputAEADEncryptor;
 import org.bouncycastle.operator.OutputEncryptor;
@@ -514,6 +518,214 @@ public class SealCMSEnvelopedDataTest
         {
             // expected
         }
+    }
+
+    private static byte[] wrongSizeKey()
+    {
+        byte[] wrongSizeKey = new byte[32];   // 256 bits of keying material, content encryption algorithm says aes128-CBC
+
+        for (int i = 0; i != wrongSizeKey.length; i++)
+        {
+            wrongSizeKey[i] = (byte)i;
+        }
+
+        return wrongSizeKey;
+    }
+
+    /*
+     * RFC 9709 EnvelopedData for aes128-CBC. JceCMSContentEncryptorBuilder.setEnableSha256HKdf() cannot derive
+     * the content key against bc-fips 2.1.2 (its FipsKDF HKDF calculator for AgreementKDFPRF.SHA256 fails with a
+     * NullPointerException), so the content is encrypted under the transported CEK and the id-alg-cek-hkdf-sha256
+     * wrapper is applied to the encoded message; the recipients are run through SealHKDFRecipientSupport, which
+     * leaves out the same unavailable HKDF step on the recipient side. A null cek uses a freshly generated
+     * aes128-CBC key.
+     */
+    private static CMSEnvelopedData hkdfEnveloped(byte[] data, RecipientInfoGenerator recipientInfoGenerator, byte[] cek)
+        throws Exception
+    {
+        CMSEnvelopedDataGenerator edGen = new CMSEnvelopedDataGenerator();
+
+        edGen.addRecipientInfoGenerator(recipientInfoGenerator);
+
+        JceCMSContentEncryptorBuilder encBuilder = new JceCMSContentEncryptorBuilder(CMSAlgorithm.AES128_CBC).setProvider(BC);
+        OutputEncryptor enc = (cek == null) ? encBuilder.build() : encBuilder.build(cek);
+
+        CMSEnvelopedData ed = withContentEncryptionAlgorithm(edGen.generate(new CMSProcessableByteArray(data), enc),
+            new AlgorithmIdentifier(CMSObjectIdentifiers.id_alg_cek_hkdf_sha256, enc.getAlgorithmIdentifier()));
+
+        Assert.assertEquals(ed.getEncryptionAlgOID(), CMSObjectIdentifiers.id_alg_cek_hkdf_sha256.getId());
+        Assert.assertEquals(AlgorithmIdentifier.getInstance(ed.getContentEncryptionAlgorithm().getParameters()).getAlgorithm(), CMSAlgorithm.AES128_CBC);
+
+        return ed;
+    }
+
+    @Test
+    public void testKeyTransWithHKDFKeySizeValidation()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        CMSEnvelopedData ed = hkdfEnveloped(data,
+            new JceKeyTransRecipientInfoGenerator(encCert).setProvider(BC), wrongSizeKey());
+
+        RecipientInformationStore recipients = ed.getRecipientInfos();
+
+        Collection c = recipients.getRecipients();
+
+        Assert.assertEquals(1, c.size());
+
+        RecipientInformation recipient = (RecipientInformation)c.iterator().next();
+
+        try
+        {
+            recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+                new JceKeyTransEnvelopedRecipient(encKp.getPrivate()).setKeySizeValidation(true), BC));
+            Assert.fail("CEK size not matching content encryption algorithm not picked up");
+        }
+        catch (CMSException e)
+        {
+            Assert.assertEquals("Expected key size for algorithm OID not found in recipient.", e.getMessage());
+        }
+
+        // without key size validation the mismatched message still decrypts
+        byte[] recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKeyTransEnvelopedRecipient(encKp.getPrivate()).setKeySizeValidation(false), BC));
+
+        Assert.assertArrayEquals(data, recData);
+
+        // a CEK matching the content encryption algorithm passes validation
+        ed = hkdfEnveloped(data, new JceKeyTransRecipientInfoGenerator(encCert).setProvider(BC), null);
+
+        recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKeyTransEnvelopedRecipient(encKp.getPrivate()).setKeySizeValidation(true), BC));
+
+        Assert.assertArrayEquals(data, recData);
+    }
+
+    @Test
+    public void testKEKWithHKDFKeySizeValidation()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        SecretKey kek = aesKey(128);
+        byte[] kekId = new byte[]{1, 2, 3, 4, 5};
+
+        CMSEnvelopedData ed = hkdfEnveloped(data,
+            new JceKEKRecipientInfoGenerator(kekId, kek).setProvider(BC), wrongSizeKey());
+
+        RecipientInformation recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        try
+        {
+            recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+                new JceKEKEnvelopedRecipient(kek).setKeySizeValidation(true), BC));
+            Assert.fail("CEK size not matching content encryption algorithm not picked up");
+        }
+        catch (CMSException e)
+        {
+            Assert.assertEquals("Expected key size for algorithm OID not found in recipient.", e.getMessage());
+        }
+
+        // without key size validation the mismatched message still decrypts
+        byte[] recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKEKEnvelopedRecipient(kek).setKeySizeValidation(false), BC));
+
+        Assert.assertArrayEquals(data, recData);
+
+        // a CEK matching the content encryption algorithm passes validation
+        ed = hkdfEnveloped(data, new JceKEKRecipientInfoGenerator(kekId, kek).setProvider(BC), null);
+
+        recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKEKEnvelopedRecipient(kek).setKeySizeValidation(true), BC));
+
+        Assert.assertArrayEquals(data, recData);
+    }
+
+    @Test
+    public void testKTSKeyTransWithHKDFKeySizeValidation()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        CMSEnvelopedData ed = hkdfEnveloped(data,
+            new JceKTSKeyTransRecipientInfoGenerator(ktsCert, "AESKW", 256).setProvider(BC), wrongSizeKey());
+
+        RecipientInformation recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+        KeyTransRecipientId rid = (KeyTransRecipientId)recipient.getRID();
+
+        try
+        {
+            recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+                new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setKeySizeValidation(true), BC));
+            Assert.fail("CEK size not matching content encryption algorithm not picked up");
+        }
+        catch (CMSException e)
+        {
+            Assert.assertEquals("Expected key size for algorithm OID not found in recipient.", e.getMessage());
+        }
+
+        // without key size validation the mismatched message still decrypts
+        byte[] recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setKeySizeValidation(false), BC));
+
+        Assert.assertArrayEquals(data, recData);
+
+        // a CEK matching the content encryption algorithm passes validation
+        ed = hkdfEnveloped(data, new JceKTSKeyTransRecipientInfoGenerator(ktsCert, "AESKW", 256).setProvider(BC), null);
+
+        recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+        rid = (KeyTransRecipientId)recipient.getRID();
+
+        recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setKeySizeValidation(true), BC));
+
+        Assert.assertArrayEquals(data, recData);
+    }
+
+    @Test
+    public void testKEMWithHKDFKeySizeValidation()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        // RSA-KEM (id-kem-rsa) KEMRecipientInfo: the recipient side is the same JceKEMRecipient code path the
+        // ML-KEM recipient uses, and needs nothing beyond the BC FIPS provider.
+        CMSEnvelopedData ed = hkdfEnveloped(data,
+            new JceKEMRecipientInfoGenerator(ktsCert, CMSAlgorithm.AES256_WRAP).setProvider(BC), wrongSizeKey());
+
+        RecipientInformation recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        try
+        {
+            recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+                new JceKEMEnvelopedRecipient(ktsKp.getPrivate()).setKeySizeValidation(true), BC));
+            Assert.fail("CEK size not matching content encryption algorithm not picked up");
+        }
+        catch (CMSException e)
+        {
+            Assert.assertEquals("Expected key size for algorithm OID not found in recipient.", e.getMessage());
+        }
+
+        // without key size validation the mismatched message still decrypts
+        byte[] recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKEMEnvelopedRecipient(ktsKp.getPrivate()).setKeySizeValidation(false), BC));
+
+        Assert.assertArrayEquals(data, recData);
+
+        // a CEK matching the content encryption algorithm passes validation
+        ed = hkdfEnveloped(data, new JceKEMRecipientInfoGenerator(ktsCert, CMSAlgorithm.AES256_WRAP).setProvider(BC), null);
+
+        recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        recData = recipient.getContent(SealHKDFRecipientSupport.withoutHKDF(
+            new JceKEMEnvelopedRecipient(ktsKp.getPrivate()).setKeySizeValidation(true), BC));
+
+        Assert.assertArrayEquals(data, recData);
     }
 
     @Test

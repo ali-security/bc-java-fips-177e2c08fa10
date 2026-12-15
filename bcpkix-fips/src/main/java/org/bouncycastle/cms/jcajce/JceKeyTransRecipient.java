@@ -261,15 +261,7 @@ public abstract class JceKeyTransRecipient
 
                 if (validateKeySize)
                 {
-                    if (encryptedEncryptionKey.equals(CMSObjectIdentifiers.id_alg_cek_hkdf_sha256))
-                    {
-                        helper.keySizeCheck(
-                            AlgorithmIdentifier.getInstance(encryptedKeyAlgorithm.getParameters()), key);
-                    }
-                    else
-                    {
-                        helper.keySizeCheck(encryptedKeyAlgorithm, key);
-                    }
+                    helper.keySizeCheck(encryptedKeyAlgorithm, key);
                 }
 
                 return key;
