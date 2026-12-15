@@ -2,7 +2,9 @@ package org.bouncycastle.cms.test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
+import java.security.AlgorithmParameters;
 import java.security.KeyPair;
+import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.security.spec.MGF1ParameterSpec;
 import java.util.Collection;
@@ -15,7 +17,10 @@ import javax.crypto.spec.PSource;
 
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.cms.CMSObjectIdentifiers;
+import org.bouncycastle.asn1.cms.GCMParameters;
+import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cms.CMSAlgorithm;
 import org.bouncycastle.cms.CMSAuthEnvelopedData;
@@ -26,6 +31,7 @@ import org.bouncycastle.cms.CMSEnvelopedDataParser;
 import org.bouncycastle.cms.CMSEnvelopedDataStreamGenerator;
 import org.bouncycastle.cms.CMSException;
 import org.bouncycastle.cms.CMSProcessableByteArray;
+import org.bouncycastle.cms.CMSTagLengthException;
 import org.bouncycastle.cms.CMSTypedStream;
 import org.bouncycastle.cms.KEKRecipientId;
 import org.bouncycastle.cms.KeyTransRecipientId;
@@ -47,7 +53,9 @@ import org.bouncycastle.cms.jcajce.JceKeyTransRecipientId;
 import org.bouncycastle.cms.jcajce.JceKeyTransRecipientInfoGenerator;
 import org.bouncycastle.cms.jcajce.JcePasswordEnvelopedRecipient;
 import org.bouncycastle.cms.jcajce.JcePasswordRecipientInfoGenerator;
+import org.bouncycastle.jcajce.spec.AEADParameterSpec;
 import org.bouncycastle.operator.OutputAEADEncryptor;
+import org.bouncycastle.operator.OutputEncryptor;
 import org.bouncycastle.operator.jcajce.JcaAlgorithmParametersConverter;
 import org.bouncycastle.test.SealTestUtil;
 import org.bouncycastle.util.io.Streams;
@@ -393,6 +401,119 @@ public class SealCMSEnvelopedDataTest
         KeyTransRecipientId rid = (KeyTransRecipientId)recipient.getRID();
         Assert.assertArrayEquals(MSG,
             recipient.getContent(new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setProvider(BC)));
+    }
+
+    private static byte[] gcmNonce()
+    {
+        byte[] nonce = new byte[12];
+        new SecureRandom().nextBytes(nonce);
+        return nonce;
+    }
+
+    private static CMSEnvelopedData withContentEncryptionAlgorithm(CMSEnvelopedData ed, AlgorithmIdentifier contentAlgorithm)
+        throws Exception
+    {
+        org.bouncycastle.asn1.cms.EnvelopedData env = org.bouncycastle.asn1.cms.EnvelopedData.getInstance(
+            ed.toASN1Structure().getContent());
+        org.bouncycastle.asn1.cms.EncryptedContentInfo eci = env.getEncryptedContentInfo();
+        org.bouncycastle.asn1.ASN1Set unprotectedAttrs = env.getUnprotectedAttrs();
+
+        return new CMSEnvelopedData(new org.bouncycastle.asn1.cms.ContentInfo(CMSObjectIdentifiers.envelopedData,
+            new org.bouncycastle.asn1.cms.EnvelopedData(env.getOriginatorInfo(), env.getRecipientInfos(),
+                new org.bouncycastle.asn1.cms.EncryptedContentInfo(eci.getContentType(), contentAlgorithm,
+                    eci.getEncryptedContent()), unprotectedAttrs)));
+    }
+
+    @Test
+    public void testKeyTransWithHKDFMinimumTagSize()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        // a 96-bit (12-octet) GCM tag - valid under RFC 5084, but below a 128-bit floor
+        AlgorithmParameters algParams = AlgorithmParameters.getInstance("GCM", BC);
+        algParams.init(new AEADParameterSpec(gcmNonce(), 96));
+
+        OutputEncryptor enc = new JceCMSContentEncryptorBuilder(NISTObjectIdentifiers.id_aes128_GCM)
+            .setProvider(BC).setAlgorithmParameters(algParams).build();
+
+        CMSEnvelopedDataGenerator edGen = new CMSEnvelopedDataGenerator();
+
+        edGen.addRecipientInfoGenerator(new JceKeyTransRecipientInfoGenerator(encCert).setProvider(BC));
+
+        // JceCMSContentEncryptorBuilder.setEnableSha256HKdf() cannot derive the content key against
+        // bc-fips 2.1.2 (its FipsKDF HKDF calculator for AgreementKDFPRF.SHA256 fails with a
+        // NullPointerException, on the decrypt side as well), so the RFC 9709 id-alg-cek-hkdf-sha256
+        // wrapper is applied to the encoded message; the tag-size check reads only the AlgorithmIdentifier
+        // and refuses before any key unwrap or derivation.
+        CMSEnvelopedData ed = withContentEncryptionAlgorithm(edGen.generate(new CMSProcessableByteArray(data), enc),
+            new AlgorithmIdentifier(CMSObjectIdentifiers.id_alg_cek_hkdf_sha256, enc.getAlgorithmIdentifier()));
+
+        Assert.assertEquals(ed.getEncryptionAlgOID(), CMSObjectIdentifiers.id_alg_cek_hkdf_sha256.getId());
+
+        AlgorithmIdentifier contentAlgId = AlgorithmIdentifier.getInstance(ed.getContentEncryptionAlgorithm().getParameters());
+
+        Assert.assertEquals(NISTObjectIdentifiers.id_aes128_GCM, contentAlgId.getAlgorithm());
+        Assert.assertEquals(12, GCMParameters.getInstance(contentAlgId.getParameters()).getIcvLen());
+
+        RecipientInformation recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+
+        // a minimum above the actual tag size is refused with CMSTagLengthException
+        try
+        {
+            recipient.getContent(new JceKeyTransEnvelopedRecipient(encKp.getPrivate()).setProvider(BC)
+                .setMinimumTagSize(128));
+
+            Assert.fail("content recovered under a tag shorter than the configured minimum");
+        }
+        catch (CMSTagLengthException e)
+        {
+            Assert.assertEquals("AEAD tag size 96 bits below required minimum 128 bits", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testKTSKeyTransMinimumTagSize()
+        throws Exception
+    {
+        byte[] data = "WallaWallaWashington".getBytes();
+
+        // a 96-bit (12-octet) GCM tag - valid under RFC 5084, but below a 128-bit floor
+        AlgorithmParameters algParams = AlgorithmParameters.getInstance("GCM", BC);
+        algParams.init(new AEADParameterSpec(gcmNonce(), 96));
+
+        OutputEncryptor enc = new JceCMSContentEncryptorBuilder(NISTObjectIdentifiers.id_aes128_GCM)
+            .setProvider(BC).setAlgorithmParameters(algParams).build();
+
+        Assert.assertEquals(12, GCMParameters.getInstance(enc.getAlgorithmIdentifier().getParameters()).getIcvLen());
+
+        CMSEnvelopedDataGenerator edGen = new CMSEnvelopedDataGenerator();
+
+        edGen.addRecipientInfoGenerator(new JceKTSKeyTransRecipientInfoGenerator(ktsCert, "AESKW", 256).setProvider(BC));
+
+        CMSEnvelopedData ed = edGen.generate(new CMSProcessableByteArray(data), enc);
+
+        RecipientInformation recipient = (RecipientInformation)ed.getRecipientInfos().getRecipients().iterator().next();
+        KeyTransRecipientId rid = (KeyTransRecipientId)recipient.getRID();
+
+        // a minimum at or below the actual tag size recovers as normal
+        byte[] recData = recipient.getContent(new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setProvider(BC)
+            .setMinimumTagSize(96));
+
+        Assert.assertArrayEquals(data, recData);
+
+        // a minimum above the actual tag size is refused with CMSTagLengthException
+        try
+        {
+            recipient.getContent(new JceKTSKeyTransEnvelopedRecipient(ktsKp.getPrivate(), rid).setProvider(BC)
+                .setMinimumTagSize(128));
+
+            Assert.fail("content recovered under a tag shorter than the configured minimum");
+        }
+        catch (CMSTagLengthException e)
+        {
+            // expected
+        }
     }
 
     @Test
