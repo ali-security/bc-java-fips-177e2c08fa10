@@ -1,6 +1,8 @@
 package org.bouncycastle.pkcs.jcajce;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.security.AlgorithmParameters;
 import java.security.Provider;
 
@@ -41,6 +43,7 @@ import org.bouncycastle.operator.InputDecryptor;
 import org.bouncycastle.operator.InputDecryptorProvider;
 import org.bouncycastle.operator.OperatorCreationException;
 import org.bouncycastle.operator.SecretKeySizeProvider;
+import org.bouncycastle.util.Properties;
 
 public class JcePKCSPBEInputDecryptorProviderBuilder
 {
@@ -122,6 +125,10 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                             ScryptParams params = ScryptParams.getInstance(alg.getKeyDerivationFunc().getParameters());
                             AlgorithmIdentifier encScheme = AlgorithmIdentifier.getInstance(alg.getEncryptionScheme());
 
+                            // The KDF cost travels in the unauthenticated container, so bound it
+                            // before deriving the key to cap the memory-exhaustion vector.
+                            checkScryptCost(params);
+
                             SecretKeyFactory keyFact = helper.createSecretKeyFactory("SCRYPT");
 
                             key = keyFact.generateSecret(new ScryptKeySpec(password,
@@ -134,13 +141,16 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                             PBKDF2Params func = PBKDF2Params.getInstance(alg.getKeyDerivationFunc().getParameters());
                             AlgorithmIdentifier encScheme = AlgorithmIdentifier.getInstance(alg.getEncryptionScheme());
 
+                            // Bound the unauthenticated iteration count before deriving the key.
+                            int iterationCount = checkIterationCount(func.getIterationCount());
+
                             if (func.isDefaultPrf())
                             {
-                                key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme)));
+                                key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme)));
                             }
                             else
                             {
-                                key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme), func.getPrf()));
+                                key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme), func.getPrf()));
                             }
                         }
 
@@ -181,7 +191,7 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                         cipher = helper.createCipher(algorithm.getId());
 
                         cipher.init(Cipher.DECRYPT_MODE, new PBKDF1Key(password, PasswordConverter.ASCII),
-                                new PBEParameterSpec(pbeParams.getSalt(), pbeParams.getIterationCount().intValue()));
+                                new PBEParameterSpec(pbeParams.getSalt(), checkIterationCount(pbeParams.getIterationCount())));
                     }
                     else
                     {
@@ -224,5 +234,71 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
         }
 
         return false;
+    }
+
+    // The KDF cost parameters of a PBES2-protected key arrive in an unauthenticated container, so
+    // they are bounded before the (memory/CPU intensive) derivation to cap a decryption-time DoS.
+    private static final int MAX_SCRYPT_BLOCK_SIZE = 1024;
+
+    /**
+     * Upper bound on the PBKDF2 / PBKDF1 iteration count honoured when decrypting a PBE-protected
+     * PKCS#8 private key (default 10,000,000).
+     */
+    private static final String PBE_MAX_ITERATION_COUNT = "org.bouncycastle.pbe.max_iteration_count";
+
+    /**
+     * Upper bound, in bytes, on the scrypt working memory (~128 * N * r) honoured when decrypting
+     * a PBES2-protected PKCS#8 private key (default 1073741824, 1 GiB).
+     */
+    private static final String PBE_MAX_SCRYPT_MEMORY = "org.bouncycastle.pbe.max_scrypt_memory";
+
+    private static void checkScryptCost(ScryptParams params)
+        throws IOException
+    {
+        BigInteger n = params.getCostParameter();
+        BigInteger r = params.getBlockSize();
+        BigInteger p = params.getParallelizationParameter();
+
+        if (n == null || r == null || p == null
+            || n.signum() <= 0 || r.signum() <= 0 || p.signum() <= 0
+            || n.bitLength() > 31 || r.bitLength() > 31 || p.bitLength() > 31)
+        {
+            throw new IOException("invalid scrypt parameters");
+        }
+
+        long blockSize = r.longValue();
+        if (blockSize > MAX_SCRYPT_BLOCK_SIZE)
+        {
+            throw new IOException("scrypt block size (" + blockSize + ") greater than " + MAX_SCRYPT_BLOCK_SIZE);
+        }
+
+        long maxMemory = Properties.asInteger(PBE_MAX_SCRYPT_MEMORY, 1 << 30);
+        // scrypt allocates ~128*r*N bytes (the V array) and ~128*r*p bytes (the B array), RFC 7914.
+        // The parallelization parameter p was previously unbounded, so a crafted key with small N
+        // and p near the engine's overflow ceiling (~2e6) allocated hundreds of MB past this budget.
+        // Bound N and p separately against the budget rather than their sum, so the original N-only
+        // limit is preserved exactly (a key with N at the boundary still loads) while p is bounded.
+        long maxCost = maxMemory / (128L * blockSize);
+        if (n.longValue() > maxCost || p.longValue() > maxCost)
+        {
+            throw new IOException("scrypt cost parameters require more than " + maxMemory + " bytes");
+        }
+    }
+
+    private static int checkIterationCount(BigInteger ic)
+        throws IOException
+    {
+        if (ic == null || ic.signum() < 0 || ic.bitLength() > 31)
+        {
+            throw new IOException("invalid iteration count");
+        }
+
+        long max = Properties.asInteger(PBE_MAX_ITERATION_COUNT, 10000000);
+        if (ic.longValue() > max)
+        {
+            throw new IOException("iteration count (" + ic + ") greater than " + max);
+        }
+
+        return ic.intValue();
     }
 }
